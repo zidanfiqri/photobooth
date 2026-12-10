@@ -20,6 +20,7 @@ Photobooth swalayan berbasis web: tamu pilih bingkai → foto otomatis → **tam
 - **3 bingkai bawaan** (Klasik 4R, Photo Strip 2×6, Kolase 4 foto) — teks nama, tanggal, warna aksen diatur dari admin.
 - **Bingkai sendiri:** desain di Canva gratis dengan kotak hijau `#00FF00` sebagai area foto, atau PNG transparan. Kotak terdeteksi otomatis.
 - **Google Drive = database utama:** 1 folder per acara + Google Sheet “Photobooth — Database” (1 baris per foto: waktu, kode, acara, bingkai, link). File di-share "siapa saja yang punya link".
+- **Live photo wall (Code.gs v1.2.0):** situs undangan (mis. `zidan-silvi`) menampilkan hasil photobooth **dan** foto kiriman tamu dari HP bergiliran di TV. Foto tamu masuk ke subfolder *Foto tamu* di folder acara dan tercatat di database yang sama.
 - **Galeri:** setiap foto otomatis tersimpan ke galeri perangkat (folder Download → aplikasi Galeri) + galeri aplikasi (cadangan).
 - **Tahan internet putus:** foto tetap tersimpan di galeri → antrean upload dengan retry otomatis. **QR tetap berlaku.**
 - **Bagikan:** tombol *Bagikan* di layar hasil (share sheet: WhatsApp, Quick Share, Bluetooth…; tanpa share sheet → QR + salin link).
@@ -88,6 +89,21 @@ Foto tersimpan di `My Drive › Photobooth › <nama folder acara>`; database di
 Ubah kode backend: *Deploy → Manage deployments → ✎ → Version: New version → Deploy* — URL tetap.
 
 Opsi di `CONFIG` (Code.gs): `PUBLIC_EVENT_FOLDER: true` → folder acara bisa dibuka siapa saja yang punya link (QR galeri di layar awal) · `ROOT_FOLDER_ID` → simpan ke folder tertentu.
+
+### Live photo wall (v1.2.0)
+Situs undangan memanggil Web App yang sama dengan token yang sama (token disimpan terenkripsi di server situs itu, tidak pernah dikirim ke HP tamu/TV):
+
+| Aksi | Fungsi |
+|---|---|
+| `wall` | daftar foto satu folder acara, terbaru dulu (maks 1.500) · `folders: true` → daftar folder acara |
+| `wall-upload` | simpan foto kiriman tamu (JPEG) ke `‹folder acara› › Foto tamu`, dicatat dengan *Sumber* = Tamu |
+| `wall-set` | ubah *Status layar* beberapa foto sekaligus (`show` / `wait` / `hide`) |
+
+Database mendapat 4 kolom baru (header ditambahkan otomatis saat versi ini pertama kali jalan; baris lama tidak berubah):
+**Sumber** (Photobooth / Tamu), **Pengirim**, **Pesan**, **Status layar** (`tampil` / `menunggu` / `disembunyikan`; kosong = tampil).
+Status layar bisa juga diubah langsung di Sheet: ketik `disembunyikan` untuk menurunkan foto dari layar TV (±15 detik kemudian).
+Teks dari tamu disimpan sebagai teks biasa (isian berawalan `=`, `+`, `-`, `@` tidak dijalankan sebagai rumus).
+Pasang: tempel Code.gs baru (TOKEN tetap) → *Deploy → Manage deployments → ✎ → New version* — URL tidak berubah, kiosk tidak perlu diubah.
 
 ## 3. Pakai di tablet
 Ringkas (detail di [DEVICE-SETUP.md](DEVICE-SETUP.md)):
