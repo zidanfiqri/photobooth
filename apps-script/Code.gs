@@ -17,6 +17,12 @@
  *              (URL tetap sama — tidak perlu ganti QR / pengaturan tablet.)
  *
  * KEAMANAN: ganti TOKEN hanya di editor Apps Script. JANGAN commit token asli ke GitHub.
+ *
+ * LIVE PHOTO WALL (v1.2.0): situs undangan (mis. zidan-silvi) memakai TOKEN yang sama untuk
+ *   - membaca daftar foto satu acara dari database (hasil photobooth + foto kiriman tamu),
+ *   - menyimpan foto kiriman tamu ke subfolder "Foto tamu" di folder acara,
+ *   - mengatur kolom "Status layar" (tampil / menunggu / disembunyikan).
+ *   Status layar juga bisa diubah langsung di Google Sheet: ketik "disembunyikan" untuk menyembunyikan foto dari layar.
  */
 const CONFIG = {
   TOKEN: 'GANTI-DENGAN-TOKEN-RAHASIA',
@@ -28,8 +34,11 @@ const CONFIG = {
   TIME_ZONE: 'Asia/Jakarta',        // zona waktu kolom "Waktu" di database
 };
 
-const VERSION = '1.1.1';
-const DB_HEADER = ['Waktu', 'Kode', 'Acara', 'Folder', 'Bingkai', 'Nama file', 'Link Drive', 'Ukuran (KB)'];
+const VERSION = '1.2.0';
+const DB_HEADER = ['Waktu', 'Kode', 'Acara', 'Folder', 'Bingkai', 'Nama file', 'Link Drive', 'Ukuran (KB)', 'Sumber', 'Pengirim', 'Pesan', 'Status layar'];
+const COL = { time: 0, code: 1, event: 2, folder: 3, frame: 4, name: 5, link: 6, kb: 7, source: 8, from: 9, msg: 10, status: 11 };
+const GUEST_SUBFOLDER = 'Foto tamu';
+const WALL_MAX = 1500;            // foto terbaru per acara yang dikirim ke photo wall
 const ID_RE = /^[0-9A-Z]{8,16}$/;
 const CACHE_TTL = 21600; // 6 jam (maksimum CacheService)
 
@@ -42,6 +51,9 @@ function doPost(e) {
   try {
     if (body.action === 'ping') return json_(ping_(body));
     if (body.action === 'upload') return json_(upload_(body));
+    if (body.action === 'wall') return json_(wall_(body));
+    if (body.action === 'wall-upload') return json_(wallUpload_(body));
+    if (body.action === 'wall-set') return json_(wallSet_(body));
     return json_({ ok: false, error: 'unknown_action' });
   } catch (err) {
     console.error(err);
@@ -65,7 +77,7 @@ function doGet(e) {
 /* ------------------------------ aksi ------------------------------- */
 function ping_(b) {
   const root = rootFolder_();
-  const out = { ok: true, version: VERSION, rootUrl: root.getUrl(), sheetUrl: dbSheet_().getParent().getUrl() };
+  const out = { ok: true, version: VERSION, features: ['wall'], rootUrl: root.getUrl(), sheetUrl: dbSheet_().getParent().getUrl() };
   if (b.folder) {
     const f = eventFolder_(b.folder);
     out.eventUrl = f.getUrl();
@@ -99,7 +111,7 @@ function upload_(b) {
   catch (err) { shared = false; } // akun Workspace bisa melarang share publik
   CacheService.getScriptCache().put('f:' + id, file.getId(), CACHE_TTL);
   try { // database: 1 baris per foto (gagal log tidak menggagalkan upload)
-    dbSheet_().appendRow([new Date(), id, String(b.eventTitle || ''), folder.getName(), String(b.frame || ''), name, file.getUrl(), Math.round(bytes.length / 1024)]);
+    dbSheet_().appendRow([new Date(), id, cell_(b.eventTitle, 80), folder.getName(), cell_(b.frame, 40), name, file.getUrl(), Math.round(bytes.length / 1024), 'Photobooth', '', '', '']);
   } catch (err) { console.error('log database gagal', err); }
   return fileInfo_(file, { shared: shared });
 }
@@ -120,6 +132,127 @@ function img_(s) {
   if (f.getSize() > CONFIG.MAX_BYTES) return { ok: false, error: 'too_large' };
   const blob = f.getBlob();
   return { ok: true, status: 'ready', name: f.getName(), mime: blob.getContentType(), data: Utilities.base64Encode(blob.getBytes()) };
+}
+
+/* --------------------- live photo wall (situs undangan) --------------------- */
+/** Daftar foto satu acara, terbaru lebih dulu. { folder, folders:true → ikut daftar semua folder acara } */
+function wall_(b) {
+  const folder = safe_(b.folder || '', 100);
+  const sh = dbSheet_();
+  const n = sh.getLastRow();
+  const out = { ok: true, version: VERSION, folder: folder, photos: [] };
+  const rows = n >= 2 ? sh.getRange(2, 1, n - 1, DB_HEADER.length).getValues() : [];
+  const fol = {};
+  for (let i = rows.length - 1; i >= 0; i--) {         // baris terbawah = paling baru
+    const r = rows[i];
+    const fname = String(r[COL.folder] || '');
+    if (b.folders && fname) {
+      const e = fol[fname] || (fol[fname] = { name: fname, count: 0, last: '' });
+      e.count++; const t = iso_(r[COL.time]); if (t > e.last) e.last = t;
+    }
+    if (!folder || fname !== folder || out.photos.length >= WALL_MAX) continue;
+    const m = /\/d\/([\w-]{10,})/.exec(String(r[COL.link] || ''));
+    if (!m) continue;
+    out.photos.push({
+      code: String(r[COL.code] || ''), fileId: m[1], time: iso_(r[COL.time]),
+      src: /^tamu$/i.test(String(r[COL.source] || '')) ? 'guest' : 'booth',
+      frame: String(r[COL.frame] || ''), from: String(r[COL.from] || ''), msg: String(r[COL.msg] || ''),
+      st: status_(r[COL.status]),
+    });
+  }
+  if (b.folders) out.folders = Object.keys(fol).map(function (k) { return fol[k]; }).sort(function (a, c) { return a.last < c.last ? 1 : -1; }).slice(0, 50);
+  return out;
+}
+
+/** Foto kiriman tamu (JPEG) → folder acara › "Foto tamu" + 1 baris database (Sumber = Tamu). Idempoten per ID. */
+function wallUpload_(b) {
+  const id = String(b.id || '').toUpperCase();
+  if (!ID_RE.test(id)) throw new Error('id_invalid');
+  if (!b.data) throw new Error('no_data');
+  const st = b.pending ? 'menunggu' : 'tampil';
+  const existing = findFile_(id);
+  if (existing) {                                       // kiriman ulang (mis. sinyal putus saat menunggu respon)
+    const row = findRow_(id);
+    if (!row) appendGuestRow_(b, id, existing, eventFolder_(b.folder || 'Tanpa Nama').getName(), st, Math.round(existing.getSize() / 1024));
+    return fileInfo_(existing, { duplicate: true, code: id, time: row ? iso_(row.time) : new Date().toISOString(), st: row ? status_(row.status) : status_(st) });
+  }
+  const bytes = Utilities.base64Decode(b.data);
+  if (bytes.length > CONFIG.MAX_BYTES) throw new Error('too_large');
+  const ev = eventFolder_(b.folder || 'Tanpa Nama');
+  const folder = subFolder_(ev, GUEST_SUBFOLDER);
+  const stamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyyMMdd-HHmmss');
+  const from = cleanText_(b.from, 40);
+  const name = id + '_' + stamp + '_tamu' + (from ? '_' + safe_(from, 24) : '') + '.jpg';
+  const file = folder.createFile(Utilities.newBlob(bytes, 'image/jpeg', name));
+  file.setDescription(JSON.stringify({ id: id, event: String(b.eventTitle || '').slice(0, 80), from: from, msg: cleanText_(b.msg, 100), source: 'tamu' }));
+  let shared = true;
+  try { file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); }
+  catch (err) { shared = false; }
+  CacheService.getScriptCache().put('f:' + id, file.getId(), CACHE_TTL);
+  const now = appendGuestRow_(b, id, file, ev.getName(), st, Math.round(bytes.length / 1024));
+  return fileInfo_(file, { shared: shared, code: id, time: now.toISOString(), st: status_(st) });
+}
+
+function appendGuestRow_(b, id, file, folderName, st, kb) {
+  const now = new Date();
+  dbSheet_().appendRow([now, id, cell_(b.eventTitle, 80), folderName, 'Foto tamu', file.getName(), file.getUrl(), kb,
+    'Tamu', cell_(cleanText_(b.from, 40), 40), cell_(cleanText_(b.msg, 100), 100), st]);
+  return now;
+}
+
+/** Ubah "Status layar" beberapa foto: { codes:[…], st:'show'|'wait'|'hide' } */
+function wallSet_(b) {
+  const word = { show: 'tampil', wait: 'menunggu', hide: 'disembunyikan' }[b.st];
+  if (!word) throw new Error('bad_status');
+  const want = {};
+  (Array.isArray(b.codes) ? b.codes : []).slice(0, 500).forEach(function (c) { const id = cleanId_(c); if (ID_RE.test(id)) want[id] = true; });
+  if (!Object.keys(want).length) throw new Error('no_codes');
+  const sh = dbSheet_();
+  const n = sh.getLastRow();
+  if (n < 2) return { ok: true, changed: 0 };
+  const codes = sh.getRange(2, COL.code + 1, n - 1, 1).getValues();
+  let changed = 0;
+  for (let i = 0; i < codes.length; i++) {
+    if (want[String(codes[i][0]).toUpperCase()]) { sh.getRange(i + 2, COL.status + 1).setValue(word); changed++; }
+  }
+  return { ok: true, changed: changed, st: b.st };
+}
+
+function findRow_(id) {
+  const sh = dbSheet_();
+  const n = sh.getLastRow();
+  if (n < 2) return null;
+  const rows = sh.getRange(2, 1, n - 1, DB_HEADER.length).getValues();
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (String(rows[i][COL.code]).toUpperCase() === id) return { time: rows[i][COL.time], status: rows[i][COL.status] };
+  }
+  return null;
+}
+
+function subFolder_(parent, name) {
+  const it = parent.getFoldersByName(name);
+  return it.hasNext() ? it.next() : parent.createFolder(name);
+}
+
+/** Kolom "Status layar": kosong/tampil → show · menunggu → wait · disembunyikan/sembunyi/ya → hide */
+function status_(v) {
+  const s = String(v == null ? '' : v).trim().toLowerCase();
+  if (!s || s === 'tampil' || s === 'show') return 'show';
+  if (s === 'menunggu' || s === 'wait') return 'wait';
+  return 'hide';
+}
+function iso_(v) {
+  if (v instanceof Date) return isNaN(v.getTime()) ? '' : v.toISOString();
+  const t = Date.parse(String(v || ''));
+  return isNaN(t) ? '' : new Date(t).toISOString();
+}
+function cleanText_(s, max) {
+  return String(s == null ? '' : s).replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max || 80);
+}
+/** Teks untuk sel Sheet: diawali =, +, -, @ → diberi ' supaya tidak dibaca sebagai rumus. */
+function cell_(s, max) {
+  const t = cleanText_(s, max);
+  return /^[=+\-@]/.test(t) ? "'" + t : t;
 }
 
 /* ----------------------------- helper ------------------------------ */
@@ -204,7 +337,15 @@ function dbSheet_() {
   }
   let sh = ss.getSheetByName('Foto');
   if (!sh) { sh = ss.getSheets()[0]; sh.setName('Foto'); }
-  if (sh.getLastRow() === 0) { sh.appendRow(DB_HEADER); sh.setFrozenRows(1); sh.getRange(1, 1, 1, DB_HEADER.length).setFontWeight('bold'); }
+  if (sh.getLastRow() === 0) { sh.appendRow(DB_HEADER); sh.setFrozenRows(1); sh.getRange(1, 1, 1, DB_HEADER.length).setFontWeight('bold'); props.setProperty('dbHeader', VERSION); }
+  else if (props.getProperty('dbHeader') !== VERSION) {   // database lama (8 kolom): tambah judul kolom baru, isi lama tidak diubah
+    const head = sh.getRange(1, 1, 1, DB_HEADER.length);
+    const cur = head.getValues()[0];
+    let fix = false;
+    const next = DB_HEADER.map(function (h, i) { if (!String(cur[i] || '').trim()) { fix = true; return h; } return cur[i]; });
+    if (fix) { head.setValues([next]); head.setFontWeight('bold'); }
+    props.setProperty('dbHeader', VERSION);
+  }
   return sh;
 }
 
